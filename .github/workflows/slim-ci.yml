@@ -1,0 +1,217 @@
+on:
+  push:
+    branches:
+      - 'claude/**'
+  pull_request:
+    branches:
+      - 'claude/**'
+  workflow_dispatch:
+
+name: Slim CI (personal fork)
+
+env:
+  CARGO_TERM_COLOR: always
+  NEXTEST_PROFILE: ci
+  WORKSPACE_TEST_ARGS: --workspace --locked --exclude command-signatures-v2
+  RUSTFLAGS: -C debuginfo=line-tables-only
+  WARPUI_USE_REAL_DISPLAY_IN_INTEGRATION_TESTS: 1
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Formatting + Clippy
+    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-lint
+
+      - name: Install build dependencies (apt)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            build-essential cmake pkg-config \
+            libssl-dev libfreetype-dev libexpat1-dev libgit2-dev \
+            libfontconfig1-dev libasound2-dev libclang-dev \
+            clang-format jq brotli python-is-python3
+
+      - name: Install protoc
+        run: |
+          PROTOC_VERSION="25.1"
+          PROTOC_ZIP="protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          curl -fsSL -o /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${PROTOC_ZIP}"
+          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+          rm /tmp/protoc.zip
+
+      - name: Check Cargo.lock is up to date
+        run: cargo metadata --locked --format-version=1 > /dev/null
+
+      - name: Run cargo fmt
+        run: cargo fmt --check
+
+      - name: Run cargo clippy (workspace)
+        run: cargo clippy --locked --workspace --exclude warp_completer --all-targets --tests -- -D warnings
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run cargo clippy (warp_completer)
+        run: cargo clippy --locked -p warp_completer --all-targets --tests -- -D warnings
+
+      - name: Install cargo-deny
+        uses: cargo-bins/cargo-binstall@v1.18.1
+        env:
+          BINSTALL_VERSION: 1.14.4
+
+      - name: Install cargo-deny binary
+        run: cargo binstall --force -y cargo-deny
+
+      - name: Check licenses
+        run: cargo deny -L error check licenses
+
+  test:
+    name: Tests (Linux)
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.92.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-test
+
+      - name: Install build + runtime + test dependencies (apt)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            build-essential cmake pkg-config \
+            libssl-dev libfreetype-dev libexpat1-dev libgit2-dev \
+            libfontconfig1-dev libasound2-dev libclang-dev \
+            clang-format jq brotli python-is-python3 \
+            locales fontconfig zlib1g \
+            libx11-6 libxcb1 libxi6 libxcursor1 libxkbcommon-x11-0 \
+            libwayland-client0 libwayland-egl1 \
+            mesa-vulkan-drivers libegl1 \
+            xvfb \
+            zsh fish vim
+
+      - name: Install protoc
+        run: |
+          PROTOC_VERSION="25.1"
+          PROTOC_ZIP="protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          curl -fsSL -o /tmp/protoc.zip \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/${PROTOC_ZIP}"
+          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+          rm /tmp/protoc.zip
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Run ssh-agent (needed by some tests)
+        run: |
+          mkdir -p ~/.ssh
+          eval "$(ssh-agent -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> $GITHUB_ENV
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> $GITHUB_ENV
+
+      - name: Get shell paths
+        id: shells
+        run: |
+          echo "bash_path=$(command -pv bash)" >> $GITHUB_OUTPUT
+          echo "zsh_path=$(which zsh)" >> $GITHUB_OUTPUT
+          echo "fish_path=$(which fish)" >> $GITHUB_OUTPUT
+          echo "pwsh_path=$(which pwsh 2>/dev/null || echo '')" >> $GITHUB_OUTPUT
+
+      - name: Compile tests
+        run: cargo nextest run ${{ env.WORKSPACE_TEST_ARGS }} --no-run
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run unit tests
+        if: success()
+        run: cargo nextest run ${{ env.WORKSPACE_TEST_ARGS }} -E "not package(integration)"
+        env:
+          WARP_SHELL_PATH: ${{ steps.shells.outputs.zsh_path }}
+
+      - name: Run shell-agnostic integration tests
+        if: success() || failure()
+        run: >-
+          xvfb-run -a
+          cargo nextest run ${{ env.WORKSPACE_TEST_ARGS }}
+          -E "package(integration) and not test(shell_integration_tests) and not test(/_ssh_/)"
+        env:
+          WARP_SHELL_PATH: ${{ steps.shells.outputs.zsh_path }}
+
+      - name: Run shell integration tests (bash)
+        if: success() || failure()
+        run: >-
+          xvfb-run -a
+          cargo nextest run ${{ env.WORKSPACE_TEST_ARGS }}
+          -E "package(integration) and test(shell_integration_tests) and not test(/_ssh_/)"
+        env:
+          WARP_SHELL_PATH: ${{ steps.shells.outputs.bash_path }}
+
+      - name: Run shell integration tests (zsh)
+        if: success() || failure()
+        run: >-
+          xvfb-run -a
+          cargo nextest run ${{ env.WORKSPACE_TEST_ARGS }}
+          -E "package(integration) and test(shell_integration_tests) and not test(/_ssh_/)"
+        env:
+          WARP_SHELL_PATH: ${{ steps.shells.outputs.zsh_path }}
+
+      - name: Run shell integration tests (fish)
+        if: success() || failure()
+        run: >-
+          xvfb-run -a
+          cargo nextest run ${{ env.WORKSPACE_TEST_ARGS }}
+          -E "package(integration) and test(shell_integration_tests) and not test(/_ssh_/)"
+        env:
+          WARP_SHELL_PATH: ${{ steps.shells.outputs.fish_path }}
+
+      - name: Run doc tests
+        if: success() || failure()
+        run: cargo test ${{ env.WORKSPACE_TEST_ARGS }} --doc
+
+      - name: Run completions-on-js tests
+        if: success() || failure()
+        run: xvfb-run -a cargo nextest run --locked -p warp_completer --features v2
+
+  ci-result:
+    name: CI result
+    timeout-minutes: 3
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() }}
+    needs:
+      - lint
+      - test
+    steps:
+      - name: Check results
+        run: |
+          lint="${{ needs.lint.result }}"
+          test="${{ needs.test.result }}"
+          if [[ "$lint" != "success" ]]; then
+            echo "::error::lint job failed (status: $lint)"
+            exit 1
+          fi
+          if [[ "$test" != "success" ]]; then
+            echo "::error::test job failed (status: $test)"
+            exit 1
+          fi
+          echo "All CI jobs passed!"
